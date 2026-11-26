@@ -319,12 +319,13 @@ struct FreqEG {                  // init -> attack level -> 0. The level curve a
 // A grain runs at the carrier frequency it was fired with, latched beside the carrier phase the grain
 // already resets. The level is not latched with it, it follows cal::LEVEL_SLEW_MS. MEASURED 2026-09-20
 // and 2026-09-21, see op_sample.
-struct WinGen { double w = 1.0, c = 0.0, fc = 0.0; bool on = false; };
+struct WinGen { double w = 1.0, c = 0.0, fc = 0.0, fci = 0.0; bool on = false; };   // fci = fc / SR (mpc-vst-fsvr)
 struct OpState {
     double phase = 0; WinGen g[2]; int nextGen = 0; double fphase = 0; int halfCount = 0;
     EG eg; FreqEG feg;
     EG ueg; FreqEG ufeg; double nphase = 0; double lp[8] = {}; uint32_t rng = 0x12345678;
     double att = 0, attS = 0, fop = 0, fw = 0, wl7 = 1, uatt = 0, nf = 0, na = 1, na2 = 1, nscale = 0, nres = 0, uprev = 0; int bw = 0, ratio = 0;   // refresh_ctl
+    double cInc = 0, cFw = 0, cFc = 0, cWinc = 0, cNf = 0; int cForm = -1, uKey = -1;   // mpc-vst-fsvr: refresh_ctl's cached quotients
 };
 struct Chan {
     bool active = false; int part = 0, note = 0, vel = 0; bool held = false, sustained = false; uint32_t age = 0;
@@ -560,7 +561,7 @@ struct Synth {
     // The unvoiced operator's level is left stepping. Its own segments in the same file sit 15 to 26 dB
     // dark above 640 Hz before any smoothing is applied, which is the noise formant's bandwidth law and
     // not this, so they cannot judge a glide; slewing it there only makes them darker.
-    inline double op_sample(OpState& s, const OpV& v, double f0, double fop, int ratio, double pm, double gain);
+    inline double op_sample(OpState& s, const OpV& v, double f0, double fop, int ratio, double pm, double gain, bool cached);
     // The per-operator frequency and level maths runs every tuning::CTL_DECIMATION samples rather than
     // every sample. Its inputs only move on the 192 Hz register tick and the voice parameters, and doing
     // it per sample (a dozen pow() calls per operator) was the whole CPU bill. The one input that moves

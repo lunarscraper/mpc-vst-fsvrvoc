@@ -2,10 +2,10 @@
   "name": "FSVR",
   "vendor": "lunarscraper",
   "uid": "FsVr",
-  "version": 4100,
+  "version": 5000,
   "so": "fsvr.so",
   "module": "module.json",
   "layout": "layout.conf",
-  "title_font": "fonts/TitilliumWeb-SemiBold.ttf",
-  "_comment": "Instrument (FS1R reconstruction). vst.json/module.json only feed mpc-vst-plugins' tools/gen_vst.py for params.h + the skin. The plugin is fsvr_vst.cpp, built by this port's own build.sh: FSVR's engine (../src, unmodified) and its factory banks (../data, embedded by banks.S) are compiled in-process; no JUCE, no GUI, no ALSA."
+  "_comment": "Instrument (FS1R reconstruction). vst.json/module.json only feed mpc-vst-plugins' tools/gen_vst.py for params.h + the skin. The plugin is fsvr_vst.cpp, built by this port's own build.sh: FSVR's engine (../src, see ../src/VENDORED.md) and its factory banks (../data, embedded by banks.S) are compiled in-process; no JUCE, no GUI, no ALSA.",
+  "skin_post": "force_look.py"
 }

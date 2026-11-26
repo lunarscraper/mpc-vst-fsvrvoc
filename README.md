@@ -6,7 +6,10 @@ Built for formant and vowel sounds: stabs, talking leads, choir pads, vocoded ph
 
 `vst/` is the plugin port (see `vst/build.sh`), built the same way as `mpc-vst-euclidier`:
 FSVR's engine (`src/`, see `src/VENDORED.md`) is compiled in-process, its factory banks (`data/`)
-are embedded. No JUCE, no GUI: the screen is an MPC skin (`vst/layout.conf`).
+are embedded. No JUCE, no GUI: the screen is an MPC skin (`vst/layout.conf`) in the Force-Look of
+`mpc-vst-rattler` 1.1 (blue): `vst/force_look.py` repaints the generated skin with large type, big buttons and
+option segments, arc knobs and framed rows. Each page has two rows of four: Q-Links 1-4 are the top row, 5-8 the
+bottom row. The Q-Links carry knobs and selectors only; buttons and on/off switches are touch only.
 
 | Tab | What it does |
 |---|---|
@@ -24,12 +27,12 @@ engine's own MIDI implementation applies: CC 80 (Formant), CC 81 (FM), CC 74/71,
 CC 91/93, CC 7, CC 5/65, sustain, bend, aftertouch, RPN, NRPN 01 xx.
 
 **CPU** (x86 benchmark, 4-note chord): A025 Everybody 15.9 % as loaded, 4.4 % with PARTS 1, 2.1 % with
-PARTS 1 + EFFECTS OFF + VOICES 2; silent: 0 %. The plugin logs its DSP load every ~5 s to `/tmp/fsvr_vst.log` on the device
+PARTS 1 + EFFECTS OFF + VOICES 2; silent: 0 %. Since 0.5.0 the engine's sample loop has no `floor` calls and almost no divides left (same sound, see `src/VENDORED.md`); on x86 that is 12-15 % less time, on the Force more. The plugin logs its DSP load every ~5 s to `/tmp/fsvr_vst.log` on the device
 (`ssh root@<device> cat /tmp/fsvr_vst.log`). `vst/test.sh` benchmarks every factory performance
 and the vowel voice on the CI machine (x86: vowel voice ~2 % of a core for one note, ~4 % for a
 4-note chord, the 20-band vocoder another ~0.5 %; the Force's Cortex-A17 is several times slower).
 
-Build/deploy workflow: see `sd88me/mpc-vst-plugins`' `docs/PORTING.md`.
+Build/deploy workflow: see `open-mpc/mpc-vst-plugins`' `docs/PORTING.md`.
 License: GPL-3.0, as FSVR.
 
 ## Hinweis

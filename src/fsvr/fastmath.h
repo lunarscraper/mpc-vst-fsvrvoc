@@ -41,6 +41,15 @@ namespace fm {
 // the pow() it replaced; n stays inside [-1000, 1000] on every path that gets here.
 static inline double scale2n(double m, int n) { uint64_t u = (uint64_t)(n + 1023) << 52; double p; std::memcpy(&p, &u, 8); return m * p; }
 
+// mpc-vst-fsvr: floor() for the sample loop. ARMv7 has no rounding instruction, so std::floor is a
+// call into libm; this is the same value (integers, -0.0 and NaN included) from one conversion.
+static inline double ffloor(double x) {
+    if (!(std::fabs(x) < 2147483648.0)) return std::floor(x);
+    double d = (double)(int)x;
+    if (d == x) return x;
+    return d > x ? d - 1.0 : d;
+}
+
 enum { RAW = 0, LUT = 1, CORDIC = 2, HYBRID = 3 };
 static const int BACKEND = FSVR_MATH;
 const char* backend_name();
@@ -65,14 +74,14 @@ static inline double tanh(double x) { return std::tanh(x); }
 #elif FSVR_MATH == 1
 // The float arithmetic in sin_turns and db2lin is the engine's original table read, kept as it was.
 static inline double sin_turns(double t) {
-    double x = (t - std::floor(t)) * 4096.0; int i = (int)x; float f = (float)(x - i);
+    double x = (t - ffloor(t)) * 4096.0; int i = (int)x; float f = (float)(x - i);
     if (i >= 4096) { i = 4095; f = 1.0f; }   // mpc-vst-fsvr: t just under an integer rounds x to 4096
     return g_sin[i] + (g_sin[i + 1] - g_sin[i]) * f;
 }
 static inline double exp2(double x) {
     if (x < -1000.0) return 0.0;
     if (x > 1000.0) x = 1000.0;
-    int n = (int)std::floor(x); double f = (x - n) * 1024.0; int i = (int)f; double t = f - i;
+    int n = (int)ffloor(x); double f = (x - n) * 1024.0; int i = (int)f; double t = f - i;
     if (i >= 1024) { i = 1023; t = 1.0; }   // mpc-vst-fsvr: x just under an integer rounds f to 1024
     return scale2n(g_exp2f[i] + (g_exp2f[i + 1] - g_exp2f[i]) * t, n);
 }

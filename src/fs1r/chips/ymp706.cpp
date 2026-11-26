@@ -30,9 +30,12 @@ void init_tables() {
         }
 }
 
-double Synth::op_sample(OpState& s, const OpV& v, double f0, double fop, int ratio, double pm, double gain) {
+double Synth::op_sample(OpState& s, const OpV& v, double f0, double fop, int ratio, double pm, double gain, bool cached) {
+    // mpc-vst-fsvr: cached = fop is s.fop and the form is the one refresh_ctl worked the increments
+    // out for, so the divides by SR come from there (the same quotients, computed once per refresh).
+    cached = cached && s.cForm == v.form;
     if (v.form <= 2) {
-        s.phase += fop / SR; if (s.phase >= 1) s.phase -= 1;
+        s.phase += cached ? s.cInc : fop / SR; if (s.phase >= 1) s.phase -= 1;
         if (v.form == 0) return gain * fsin(s.phase + pm);
         // all1 and all2 are a stored waveform read by phase, the same way the sine is: one period of
         // the skirt's window with its mean taken out, so a modulator reaches it as phase like any other
@@ -42,7 +45,7 @@ double Synth::op_sample(OpState& s, const OpV& v, double f0, double fop, int rat
         // replaces was 36 to 66 dB out by skirt 7. At skirt 0 the DC-free sin^2 is -cos / 2, the single
         // partial the unit gives, and the mean is gone because the unit's is: every all1/all2 take reads
         // mean / rms under 0.03 where a raw sin^2 pulse train sits at 0.7. docs/skirt.md.
-        double x = s.phase + pm; x -= floor(x);
+        double x = s.phase + pm; x -= fm::ffloor(x);
         return gain * cal::FORM_LEVEL * 2.0 * (fwin(v.form == 1, v.skirt, x) - g_winDC[v.form == 1][v.skirt]);
     }
     double fw, fc, wl;
@@ -74,9 +77,9 @@ double Synth::op_sample(OpState& s, const OpV& v, double f0, double fop, int rat
     else if (v.form == 5 || v.form == 6) { fw = fop; fc = fop * (ratio + 1); wl = 1.0; }
     else { fw = 2 * fop; fc = fop; wl = 1.0; }
     wl = std::min(wl, 2.0);
-    s.fphase += fw / SR;
+    s.fphase += cached ? s.cFw : fw / SR;
     if (s.fphase >= 1) {
-        s.fphase -= 1; WinGen& g = s.g[s.nextGen]; g.on = true; g.w = 0; g.fc = fc;
+        s.fphase -= 1; WinGen& g = s.g[s.nextGen]; g.on = true; g.w = 0; g.fc = fc; g.fci = cached ? s.cFc : fc / SR;
         // The formant restarts its carrier every grain, which is what holds its peak still while the
         // fundamental moves. The odd forms retrigger twice a period, so restarting there would put
         // half a cycle of alternation into the grain train and land the group on the even partials;
@@ -84,13 +87,13 @@ double Synth::op_sample(OpState& s, const OpV& v, double f0, double fop, int rat
         g.c = (v.form == 3 || v.form == 4) && (s.halfCount & 1) ? 0.5 : 0.0;
         s.nextGen ^= 1; s.halfCount++;
     }
-    double winc = fw / (wl * SR), y = 0;
+    double winc = cached ? s.cWinc : fw / (wl * SR), y = 0;
     // The "1" forms and the formant take the asymmetric window, the "2" forms the symmetric one.
     int fam = v.form == 3 || v.form == 5 || v.form == 7;
     for (int k = 0; k < 2; k++) {
         WinGen& g = s.g[k]; if (!g.on) continue;
         g.w += winc; if (g.w >= 1) { g.on = false; continue; }
-        y += gain * fwin(fam, v.skirt, g.w) * fsin(g.c + pm); g.c += g.fc / SR;
+        y += gain * fwin(fam, v.skirt, g.w) * fsin(g.c + pm); g.c += g.fci;
     }
     if (v.form == 7) { if (cal::FRMT_NORM != 0.0) y *= pow(1.0 / wl, cal::FRMT_NORM); }
     else y *= cal::FORM_LEVEL * 2.0 / wl;    // every form but sine and frmt; a shorter grain carries less
@@ -137,6 +140,17 @@ void Synth::refresh_ctl(Chan& C) {
         s.bw = clampi(C.bwReg[o] + C.vcBw[o][0], 0, 99);                 // register 0x218, the formant's
         s.ratio = v.form == 7 ? 0 : clampi(C.frmtWord[o], 0, 99);         // register 0x230, every other form's
         s.wl7 = std::min(cal::FRMT_WL_MAX, C.f0 / (cal::FRMT_BW_HZ0 * fm::exp2(s.bw / cal::FRMT_BW_DB)));
+        // mpc-vst-fsvr: op_sample's per-sample quotients for this fop, by the same expressions.
+        s.cForm = v.form;
+        if (v.form <= 2) s.cInc = fop / SR;
+        else {
+            double fw, fc, wl;
+            if (v.form == 7) { fw = s.fw; fc = fop; wl = s.wl7; }
+            else if (v.form == 5 || v.form == 6) { fw = fop; fc = fop * (s.ratio + 1); wl = 1.0; }
+            else { fw = 2 * fop; fc = fop; wl = 1.0; }
+            wl = std::min(wl, 2.0);
+            s.cFw = fw / SR; s.cFc = fc / SR; s.cWinc = fw / (wl * SR);
+        }
         }
         unvoiced:
         if (s.ueg.done()) continue;   // the same, and simpler: the unvoiced attenuation is never negative, so a finished noise EG is gated for good
@@ -150,11 +164,17 @@ void Synth::refresh_ctl(Chan& C) {
         else if (u.mode) nf = C.f0;
         else nf = word_hz(C.ufreqWord[o] + C.ufbW[o] + (C.regFM * u.fms) / 7 + C.vcFreq[o][1]);
         s.nf = nf * fm::exp2(u.transpose / 12.0);
+        s.cNf = s.nf / SR;   // mpc-vst-fsvr
         // MEASURED noise formant, docs/noise.md and cal.h: two unequal digital one-poles on white noise,
         // their coefficients and the band's peak gain read off the tables against the register and the
         // skirt. The gain is the band's PEAK, not its RMS, which is what the fit measured; the RMS follows
         // from the coefficients and is what the resonance carrier is set against.
         int ureg = clampi(C.ubwReg[o] + C.vcBw[o][1], 0, 127);
+        // mpc-vst-fsvr: the four values below depend on the register, the skirt and the resonance
+        // only, so they are worked out again only when one of those moved.
+        int ukey = ureg | (u.skirt & 0xFF) << 8 | (u.res & 0xFF) << 16;
+        if (ukey == s.uKey) continue;
+        s.uKey = ukey;
         NoiseBand nb = noise_band(ureg, u.skirt);
         s.na = nb.a1; s.na2 = nb.a2;
         double resDc, resNoise; ures(ureg, u.res, resDc, resNoise);
@@ -223,8 +243,9 @@ void Synth::render_chan(Chan& C, double& outL, double& outR) {
             // fixed operator does not take that word at all, it takes its own coarse/fine bytes.
             // Formant operators are NOT covered either way by any capture, so they keep the EG here
             // rather than being changed on a guess.
-            if (!v.fixed && s.feg.stage < 2) fop *= fm::exp2(s.feg.tick() / 12.0);
-            y = op_sample(s, v, s.fw, fop, s.ratio, in * FM_INDEX, gain);
+            bool feg = !v.fixed && s.feg.stage < 2;
+            if (feg) fop *= fm::exp2(s.feg.tick() / 12.0);
+            y = op_sample(s, v, s.fw, fop, s.ratio, in * FM_INDEX, gain, !feg);
         }
         Cb = y; if (t0 & 2) H = y; if (t1 & 4) S += y; if (t0 & 4) fbNew = y;
         if (t1 & 1) mix += y * partV;
@@ -233,13 +254,14 @@ void Synth::render_chan(Chan& C, double& outL, double& outR) {
         double uegdb = s.ueg.tick();
         if (uegdb - s.uatt > -100) {
             double nf = s.nf;
-            if (s.ufeg.stage < 2) nf *= fm::exp2(s.ufeg.tick() / 12.0);
+            bool ufeg = s.ufeg.stage < 2;   // mpc-vst-fsvr: else the quotient from refresh_ctl
+            if (ufeg) nf *= fm::exp2(s.ufeg.tick() / 12.0);
             s.rng ^= s.rng << 13; s.rng ^= s.rng >> 17; s.rng ^= s.rng << 5;
             // Uniform in [-1, 1) scaled to unit variance, so the tables in cal.h read in the band's own RMS.
             double nz = ((int32_t)s.rng) * (1.7320508 / 2147483648.0);
             s.lp[0] += (nz - s.lp[0]) * s.na; s.lp[1] += (s.lp[0] - s.lp[1]) * s.na2;
             nz = s.lp[1] * s.nscale + s.nres;
-            s.nphase += nf / SR; if (s.nphase >= 1) s.nphase -= 1;
+            s.nphase += ufeg ? nf / SR : s.cNf; if (s.nphase >= 1) s.nphase -= 1;
             // The unvoiced output is the mean of this sample and the last, see cal.h: the unit's noise
             // falls off above 8 kHz on a cos^2 that no voiced operator shows, whichever centre it is at.
             double u1 = nz * fsin(s.nphase);

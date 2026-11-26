@@ -241,6 +241,15 @@ static int param_index(const char *key) {
     return -1;
 }
 
+/* The buttons (module.json "access": "write"): momentary, they fire on press and read back 0. Kept here rather than
+ * read from params.h, so the plugin does not depend on which mpc-vst-plugins tools version wrote params.h. */
+static bool is_momentary(int i) {
+    static const char *const keys[] = {"perf_load", "rand_go", "panic", "make", "rand_vowel", "fseq_rand",
+                                       "mutate", "undo", "save", "user_load"};
+    for (const char *k : keys) if (!std::strcmp(PARAMS[i].key, k)) return true;
+    return false;
+}
+
 /* ---- vowels: F1..F5 in Hz (Peterson & Barney averages for F1-F3; F4/F5 typical values) --- */
 static const char *const VOWEL_NAMES[8] = {"A", "E", "I", "O", "U", "AE", "ER", "UH"};
 static const double VOWELS[3][8][5] = {
@@ -1249,7 +1258,7 @@ static void setParameter(AEffect *e, int32_t i, float n) {
     if (i < 0 || i >= NPARAMS) return;
     const param_t *p = &PARAMS[i];
     if (popup_set(w->open, i, n)) return;
-    if (p->momentary) {
+    if (is_momentary(i)) {
         if (n <= 0.5f) return;
         press(w, p->key);
         w->notify[i].store(2);
@@ -1297,7 +1306,7 @@ static float getParameter(AEffect *e, int32_t i) {
     Plugin *w = (Plugin *)e->object;
     if (i < 0 || i >= NPARAMS) return 0.0f;
     if (popup_is(i)) return w->open[i];
-    return PARAMS[i].momentary ? 0.0f : w->cache[i].load();
+    return is_momentary(i) ? 0.0f : w->cache[i].load();
 }
 
 /* ---- project chunk: "FSVR" 2, settings as text, then the engine's whole state ---------- */
@@ -1452,7 +1461,7 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
         return 1;
     case effGetParamDisplay:
         if (idx < 0 || idx >= NPARAMS) return 0;
-        if (PARAMS[idx].momentary) { copy_str(p, "", 24); return 1; }
+        if (is_momentary(idx)) { copy_str(p, "", 24); return 1; }
         display(w, idx, (char *)p);
         return 1;
     case effSetSampleRate:

@@ -90,7 +90,8 @@ typedef struct {
 typedef struct { int32_t numEvents; intptr_t reserved; VstEvent *events[2]; } VstEvents;
 
 enum {
-    effOpen = 0, effClose = 1, effGetParamLabel = 6, effGetParamDisplay = 7, effGetParamName = 8,
+    effOpen = 0, effClose = 1, effSetProgram = 2, effGetProgram = 3, effSetProgramName = 4, effGetProgramName = 5,
+    effGetProgramNameIndexed = 29, effGetParamLabel = 6, effGetParamDisplay = 7, effGetParamName = 8,
     effSetSampleRate = 10, effSetBlockSize = 11, effMainsChanged = 12, effGetChunk = 23,
     effSetChunk = 24, effProcessEvents = 25, effCanBeAutomated = 26, effGetPlugCategory = 35,
     effGetEffectName = 45, effGetVendorString = 47, effGetProductString = 48,
@@ -235,6 +236,10 @@ static const Macro MACROS[] = {
     {"volume",    0x0B,  7, -1,   false},
 };
 static const int NMACROS = (int)(sizeof MACROS / sizeof MACROS[0]);
+
+/* VST programs = the Force's preset list: user slots U001-U032 first, then factory A001-C128 */
+static const int NUSERPROG = 32, NFACTPROG = 384, NPROGS = NUSERPROG + NFACTPROG;
+static std::atomic<int> g_user_gen{0};   /* bumped by every SAVE/rename, so other FSVR instances read the slots again */
 
 static int param_index(const char *key) {
     for (int i = 0; i < NPARAMS; i++) if (!std::strcmp(PARAMS[i].key, key)) return i;
@@ -509,6 +514,8 @@ struct Plugin {
     volatile int release[NPARAMS] = {0};   /* popup.h: a popup closed, report 0 to the host */
     std::atomic<bool> update_display{false};
     std::atomic<int> perf{0};              /* the last loaded factory performance */
+    std::atomic<int> prog{NUSERPROG};      /* the VST program shown in the Force's preset list (see programs below) */
+    int user_gen = -1;                     /* g_user_gen this instance's user_names were read at */
     int pc_bank = 0;                       /* bank select LSB 0..2 for program change -> performance */
     float sr = 44100.0f;
     Ev evq[256];
@@ -692,6 +699,8 @@ static void load_perf(Plugin *w, int index, bool undoable = true) {
             w->dev.loadSyx(f.fseqs[(size_t)num].syx.data(), f.fseqs[(size_t)num].syx.size(), 0, 0);
     }
     w->perf.store(index);
+    w->prog.store(NUSERPROG + index);
+    w->update_display.store(true);
     w->vowel_active = false;
     for (int p = 0; p < 4; p++) w->banks[p] = d[192 + 52 * p + 1];
     apply_parts(w);
@@ -854,7 +863,11 @@ static void mutate(Plugin *w) {
     LOG("[fsvr_vst] mutate %.0f %%\n", 100 * a);
 }
 
-/* ---- user library: <plugin dir>/fsvr_user/FSVR_nnn.syx, the engine state as bulk dumps --- */
+/* ---- user library: <plugin dir>/fsvr_user/FSVR_nnn.syx, the engine state as bulk dumps --- *
+ * The first NUSERPROG slots are also VST programs, so the Force's preset list shows, loads and
+ * names them (U001-U032, then the 384 factory performances A001-C128). An optional
+ * FSVR_nnn.txt beside a dump holds the name the Force gave it; without one the slot is named
+ * after part 1's voice. */
 static std::string plugin_dir() {
     Dl_info info;
     if (dladdr((void *)&plugin_dir, &info) && info.dli_fname) {
@@ -869,6 +882,21 @@ static std::string user_path(int n) {
     char buf[32];
     std::snprintf(buf, sizeof buf, "/FSVR_%03d.syx", n);
     return user_dir() + buf;
+}
+static std::string user_name_path(int n) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "/FSVR_%03d.txt", n);
+    return user_dir() + buf;
+}
+static std::string read_name(int n) {   /* the name the Force gave the slot, "" if none */
+    FILE *f = std::fopen(user_name_path(n).c_str(), "rb");
+    if (!f) return "";
+    char buf[64] = {0};
+    size_t k = std::fread(buf, 1, sizeof buf - 1, f);
+    std::fclose(f);
+    std::string nm(buf, k);
+    while (!nm.empty() && (nm.back() == '\n' || nm.back() == '\r' || nm.back() == ' ')) nm.pop_back();
+    return nm.substr(0, 19);
 }
 static bool read_file(const std::string &path, std::vector<uint8_t> &out) {
     FILE *f = std::fopen(path.c_str(), "rb");
@@ -886,20 +914,28 @@ static std::string state_name(const std::vector<uint8_t> &st) {   /* the voice n
     return "?";
 }
 static void scan_user(Plugin *w) {
+    const int gen = g_user_gen.load();
     std::vector<std::string> names(199);
     for (int n = 1; n <= 199; n++) {
         std::vector<uint8_t> st;
-        if (read_file(user_path(n), st)) names[(size_t)n - 1] = state_name(st);
+        if (read_file(user_path(n), st)) { std::string nm = read_name(n); names[(size_t)n - 1] = nm.empty() ? state_name(st) : nm; }
     }
     std::lock_guard<std::mutex> lk(w->uiMutex);
     w->user_names = names;
+    w->user_gen = gen;
 }
 static void save_user(Plugin *w) {
     ::mkdir(user_dir().c_str(), 0755);
-    int n = 1;
-    { std::lock_guard<std::mutex> lk(w->uiMutex);
-      while (n <= 199 && !w->user_names[(size_t)n - 1].empty()) n++; }
+    /* the user program picked in the Force's list (or with USER) is overwritten; with a factory
+     * performance picked, the first free slot takes it */
+    int n = w->prog.load() < NUSERPROG ? w->prog.load() + 1 : 0;
+    if (!n) {
+        std::lock_guard<std::mutex> lk(w->uiMutex);
+        n = 1;
+        while (n <= 199 && !w->user_names[(size_t)n - 1].empty()) n++;
+    }
     if (n > 199) { LOG("[fsvr_vst] user library full\n"); return; }
+    std::remove(user_name_path(n).c_str());   /* a new sound: named after its voice again */
     std::vector<uint8_t> st;
     w->dev.getState(st);
     FILE *f = std::fopen(user_path(n).c_str(), "wb");
@@ -908,11 +944,17 @@ static void save_user(Plugin *w) {
     std::fclose(f);
     { std::lock_guard<std::mutex> lk(w->uiMutex); w->user_names[(size_t)n - 1] = state_name(st); }
     set_ui(w, IDX_USER, n);
+    if (n <= NUSERPROG) w->prog.store(n - 1);
+    g_user_gen.fetch_add(1);
+    w->user_gen = g_user_gen.load();
+    w->update_display.store(true);   /* the Force reads the list again */
     LOG("[fsvr_vst] saved %s\n", user_path(n).c_str());
 }
 static void load_user(Plugin *w) {
     std::vector<uint8_t> st;
-    if (!read_file(user_path(ui(w, IDX_USER)), st)) return;
+    const int n = ui(w, IDX_USER);
+    if (!read_file(user_path(n), st)) return;   /* an empty slot leaves the current sound alone */
+    if (n <= NUSERPROG) { w->prog.store(n - 1); w->update_display.store(true); }
     push_undo(w);
     w->dev.allNotesOff();
     if (!w->dev.setState(st.data(), st.size())) return;
@@ -1325,7 +1367,7 @@ static intptr_t get_chunk(Plugin *w, void **ptr) {
     }
     {
         std::lock_guard<std::mutex> lk(w->uiMutex);
-        std::snprintf(buf, sizeof buf, "va=%d;", w->vowel_active ? 1 : 0);
+        std::snprintf(buf, sizeof buf, "va=%d;prog=%d;", w->vowel_active ? 1 : 0, w->prog.load());
         t += buf;
         if (!w->vox_loaded.empty() && w->vox_loaded.find(';') == std::string::npos) t += "vf=" + w->vox_loaded + ";";
         std::snprintf(buf, sizeof buf, "pb=%d,%d,%d,%d;", w->banks[0], w->banks[1], w->banks[2], w->banks[3]);
@@ -1350,6 +1392,7 @@ static intptr_t set_chunk(Plugin *w, const void *data, intptr_t len) {
     if (7 + tl > (size_t)len) return 0;
     std::string t((const char *)b + 7, tl);
     bool va = false;
+    int prog = -1;
     std::string vox_name;
     VowelSpec sp;
     size_t pos = 0;
@@ -1362,6 +1405,7 @@ static intptr_t set_chunk(Plugin *w, const void *data, intptr_t len) {
         if (eq == std::string::npos) continue;
         std::string k = kv.substr(0, eq), v = kv.substr(eq + 1);
         if (k == "va") va = std::atoi(v.c_str()) != 0;
+        else if (k == "prog") prog = std::atoi(v.c_str());   /* which program was shown; the state below is the sound */
         else if (k == "vf") vox_name = v;
         else if (k == "pb") std::sscanf(v.c_str(), "%d,%d,%d,%d", &w->banks[0], &w->banks[1], &w->banks[2], &w->banks[3]);
         else if (k.size() == 2 && k[0] == 's' && k[1] >= '0' && k[1] <= '4') {
@@ -1373,6 +1417,7 @@ static intptr_t set_chunk(Plugin *w, const void *data, intptr_t len) {
         }
     }
     w->perf.store(ui(w, IDX_PERF));
+    w->prog.store(prog >= 0 && prog < NPROGS ? prog : NUSERPROG + w->perf.load());   /* older chunks: the performance */
     { std::lock_guard<std::mutex> lk(w->uiMutex); w->spec = sp; w->undo.clear(); }
     if (!vox_name.empty()) {                    /* the file by name, wherever it sits in the list now */
         std::vector<std::string> names = scan_vox();
@@ -1389,12 +1434,64 @@ static intptr_t set_chunk(Plugin *w, const void *data, intptr_t len) {
     } else {
         load_perf(w, w->perf.load(), false);   /* state unreadable: at least the performance */
     }
+    w->update_display.store(true);
     apply_output(w);
     w->dev.setEffects(ui(w, IDX_FX) == 0);
     apply_parts(w);
     apply_latency(w);
     w->reset_held.store(true);
     return 1;
+}
+
+/* ---- programs: what the Force's preset list shows, loads and renames -------------- */
+static std::string prog_title(Plugin *w, int i) {
+    char buf[40];
+    if (i < NUSERPROG) {
+        if (w->user_gen != g_user_gen.load()) scan_user(w);   /* another instance saved or renamed */
+        std::lock_guard<std::mutex> lk(w->uiMutex);
+        const std::string nm = i < (int)w->user_names.size() ? w->user_names[(size_t)i] : "";
+        std::snprintf(buf, sizeof buf, "U%03d %s", i + 1, nm.empty() ? "(leer)" : nm.c_str());
+    } else {
+        const Factory &f = factory();
+        const int u = i - NUSERPROG;
+        std::snprintf(buf, sizeof buf, "%c%03d %s", 'A' + u / 128, u % 128 + 1,
+                      u < (int)f.perfs.size() ? f.perfs[(size_t)u].name.c_str() : "");
+    }
+    std::string t = buf;
+    while (!t.empty() && t.back() == ' ') t.pop_back();
+    return t.substr(0, 23);
+}
+static void set_program(Plugin *w, int v) {
+    if (v < 0 || v >= NPROGS) return;
+    if (v < NUSERPROG) {                       /* a user slot: load it if it holds a sound */
+        w->prog.store(v);
+        set_ui(w, IDX_USER, v + 1);
+        load_user(w);
+    } else {
+        load_perf(w, v - NUSERPROG);           /* sets prog */
+    }
+    w->update_display.store(true);
+}
+static void rename_program(Plugin *w, const char *name) {   /* only a saved user slot keeps a name */
+    const int v = w->prog.load();
+    if (!name || v >= NUSERPROG) return;
+    {
+        std::lock_guard<std::mutex> lk(w->uiMutex);
+        if (v >= (int)w->user_names.size() || w->user_names[(size_t)v].empty()) return;
+    }
+    std::string nm(name);
+    for (char &c : nm) if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+    if (nm.size() > 5 && nm[0] == 'U' && std::isdigit((unsigned char)nm[1]) && nm[4] == ' ') nm = nm.substr(5);   /* "U003 name" -> "name" */
+    nm = nm.substr(0, 19);
+    if (nm.empty()) return;
+    FILE *f = std::fopen(user_name_path(v + 1).c_str(), "wb");
+    if (!f) return;
+    std::fputs(nm.c_str(), f);
+    std::fclose(f);
+    { std::lock_guard<std::mutex> lk(w->uiMutex); w->user_names[(size_t)v] = nm; }
+    g_user_gen.fetch_add(1);
+    w->user_gen = g_user_gen.load();
+    w->update_display.store(true);
 }
 
 /* ---- dispatcher ---------------------------------------------------------------- */
@@ -1493,6 +1590,14 @@ static intptr_t dispatcher(AEffect *e, int32_t op, int32_t idx, intptr_t v, void
     }
     case effGetChunk: return get_chunk(w, (void **)p);
     case effSetChunk: return set_chunk(w, p, v);
+    case effSetProgram: set_program(w, (int)v); return 0;
+    case effGetProgram: return w->prog.load();
+    case effGetProgramName: if (p) copy_str(p, prog_title(w, w->prog.load()).c_str(), 24); return 0;
+    case effGetProgramNameIndexed:
+        if (idx < 0 || idx >= NPROGS || !p) return 0;
+        copy_str(p, prog_title(w, idx).c_str(), 24);
+        return 1;
+    case effSetProgramName: rename_program(w, (const char *)p); return 0;
     default: return 0;
     }
 }
@@ -1556,6 +1661,7 @@ extern "C" __attribute__((visibility("default"))) AEffect *VSTPluginMain(audioMa
     e->getParameter = getParameter;
     e->processReplacing = processReplacing;
     e->numParams = NPARAMS;
+    e->numPrograms = NPROGS;
     e->numInputs = 0;
     e->numOutputs = 2;
     e->flags = effFlagsCanReplacing | effFlagsIsSynth | effFlagsProgramChunks;

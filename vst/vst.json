@@ -2,7 +2,7 @@
   "name": "FSVR",
   "vendor": "lunarscraper",
   "uid": "FsVr",
-  "version": 5000,
+  "version": 6000,
   "so": "fsvr.so",
   "module": "module.json",
   "layout": "layout.conf",
